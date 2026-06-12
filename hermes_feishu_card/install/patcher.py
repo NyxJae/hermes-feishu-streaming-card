@@ -360,11 +360,27 @@ def _apply_cron_patch(content: str) -> str:
         expected = _render_cron_hook_block(indent, newline)
         if lines[begin_index : end_index + 1] == expected:
             return content
-        return "".join(lines[:begin_index] + expected + lines[end_index + 1 :])
+
+        # Check if the existing block is already at the correct (new) position
+        tree = _parse_content_with_markers(content)
+        targets_loc = _find_cron_deliver_after_targets_location(tree, lines)
+        if targets_loc is not None:
+            correct_pos, _ = targets_loc
+            if begin_index == correct_pos:
+                # Already at correct position, just upgrade content in-place
+                return "".join(lines[:begin_index] + expected + lines[end_index + 1 :])
+
+        # Block is at wrong position (old function-body-start) — remove and re-insert
+        content = "".join(lines[:begin_index] + lines[end_index + 1 :])
+        # Fall through to fresh apply below
 
     tree = _parse_content(content)
     lines = content.splitlines(keepends=True)
-    deliver_body = _find_cron_deliver_body_location(tree, lines)
+    # Try the new "after targets" position first
+    deliver_body = _find_cron_deliver_after_targets_location(tree, lines)
+    if deliver_body is None:
+        # Fall back to function body start
+        deliver_body = _find_cron_deliver_body_location(tree, lines)
     if deliver_body is None:
         return content
 
@@ -571,6 +587,29 @@ def _is_cron_deliver(node) -> bool:
     return isinstance(node, ast.FunctionDef) and node.name == _CRON_DELIVER_NAME
 
 
+def _is_targets_assignment(node):
+    """Check if an AST node is a `targets = ...` assignment."""
+    return (
+        isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "targets"
+    )
+
+
+def _find_cron_deliver_after_targets_location(tree, lines):
+    """Find insertion point after `targets = _resolve_delivery_targets(job)` in _deliver_result.
+    Returns (insert_at, indent) or None if no targets assignment found."""
+    for node in tree.body:
+        if _is_cron_deliver(node):
+            for child in node.body:
+                if _is_targets_assignment(child):
+                    insert_at = child.end_lineno
+                    return insert_at, _line_indent(lines, insert_at)
+    return None
+
+
+
 def _find_owned_block(content: str):
     begin_count = content.count(PATCH_BEGIN)
     end_count = content.count(PATCH_END)
@@ -661,19 +700,31 @@ def _find_owned_cron_block(content: str):
     begin_index, end_index = marker_block
     indent = _leading_whitespace(_strip_line_ending(lines[begin_index]))
     newline = _line_ending(lines[begin_index]) or _detect_newline(content)
-    expected = _render_cron_hook_block(indent, newline)
+
+    # Accept both new-style (with targets injection) and old-style blocks
+    expected_new = _render_cron_hook_block(indent, newline)
+    expected_old = _render_legacy_cron_hook_block(indent, newline)
     actual = lines[begin_index : end_index + 1]
-    if actual != expected:
+    if actual not in (expected_new, expected_old):
         raise ValueError("corrupt cron patch markers")
 
     tree = _parse_content_with_markers(content)
+
+    # Try new position (after targets = ... assignment)
+    targets_loc = _find_cron_deliver_after_targets_location(tree, lines)
+    if targets_loc is not None:
+        insert_at, _ = targets_loc
+        if begin_index == insert_at:
+            return begin_index, end_index
+
+    # Try old position (function body start)
     cron_deliver_body = _find_cron_deliver_body_location(tree, lines)
-    if cron_deliver_body is None:
-        raise ValueError("corrupt cron patch markers")
-    first_body_index, _body_indent = cron_deliver_body
-    if begin_index != first_body_index - 1:
-        raise ValueError("corrupt cron patch markers")
-    return begin_index, end_index
+    if cron_deliver_body is not None:
+        first_body_index, _ = cron_deliver_body
+        if begin_index == first_body_index - 1:
+            return begin_index, end_index
+
+    raise ValueError("corrupt cron patch markers")
 
 
 def _parse_content_with_markers(content: str):
@@ -1143,6 +1194,33 @@ def _render_approval_hook_block(indent: str, newline: str):
 
 
 def _render_cron_hook_block(indent: str, newline: str):
+    """Render the cron hook block with targets injection for chat_id resolution."""
+    inner_indent = _child_indent(indent)
+    return [
+        f"{indent}{CRON_PATCH_BEGIN}{newline}",
+        f"{indent}try:{newline}",
+        (
+            f"{inner_indent}from hermes_feishu_card.hook_runtime "
+            f"import emit_cron_delivery as _hfc_emit_cron{newline}"
+        ),
+        f"{inner_indent}_hfc_cron_locals = dict(locals()){newline}",
+        (
+            f'{inner_indent}_hfc_cron_locals["_hfc_resolved_targets"] '
+            f"= locals().get(\"targets\"){newline}"
+        ),
+        f"{inner_indent}_hfc_cron_metadata = {{\"delivery_kind\": \"cron\"}}{newline}",
+        f"{inner_indent}# event_name=\"message.completed\"{newline}",
+        f"{inner_indent}if _hfc_emit_cron(_hfc_cron_locals):{newline}",
+        f"{_child_indent(inner_indent)}return None{newline}",
+        f"{indent}except Exception:{newline}",
+        f"{inner_indent}pass{newline}",
+        f"{indent}{CRON_PATCH_END}{newline}",
+    ]
+
+
+def _render_legacy_cron_hook_block(indent: str, newline: str):
+    """Render the OLD cron hook block (before targets injection fix).
+    Kept for backward compat: _find_owned_cron_block accepts both old and new formats."""
     inner_indent = _child_indent(indent)
     return [
         f"{indent}{CRON_PATCH_BEGIN}{newline}",
@@ -1159,6 +1237,7 @@ def _render_cron_hook_block(indent: str, newline: str):
         f"{inner_indent}pass{newline}",
         f"{indent}{CRON_PATCH_END}{newline}",
     ]
+
 
 
 def _render_placeholder_hook_block(indent: str, newline: str):

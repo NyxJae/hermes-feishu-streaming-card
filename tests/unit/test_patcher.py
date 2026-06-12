@@ -73,6 +73,37 @@ def test_apply_patch_013_plus_inserts_cron_delivery_hook():
     assert patcher.remove_patch(patched) == content
 
 
+def test_apply_patch_013_plus_inserts_cron_hook_after_targets_assignment():
+    """Verify cron hook is inserted after `targets = ...` when _deliver_result has one."""
+    content = (
+        "def _deliver_result(job: dict, content: str, adapters=None, loop=None):\n"
+        "    targets = _resolve_delivery_targets(job)\n"
+        "    delivery_content = content\n"
+        "    return adapter.send('chat', delivery_content)\n"
+        "\n"
+        "async def _handle_message_with_agent(self, event, source, _quick_key, run_generation):\n"
+        "    response = 'ok'\n"
+        "    _response_time = 1\n"
+        "    agent_result = {}\n"
+        "    return response\n"
+    )
+    patched = patcher.apply_patch(content, strategy="gateway_run_013_plus")
+    assert patcher.CRON_PATCH_BEGIN in patched
+    assert "_hfc_cron_locals = dict(locals())" in patched
+    assert '_hfc_cron_locals["_hfc_resolved_targets"]' in patched
+    assert "event_name=\"message.completed\"" in patched
+    assert '"delivery_kind": "cron"' in patched
+    # Verify roundtrip
+    assert patcher.remove_patch(patched) == content
+    # Verify the hook is inserted AFTER targets = ... line, not before it
+    targets_line = "    targets = _resolve_delivery_targets(job)\n"
+    cron_patch_pos = patched.index(patcher.CRON_PATCH_BEGIN)
+    targets_pos = patched.index(targets_line)
+    assert cron_patch_pos > targets_pos, (
+        f"CRON_PATCH_BEGIN at {cron_patch_pos} should be after targets line at {targets_pos}"
+    )
+
+
 def test_cron_marker_block_in_other_function_is_not_owned():
     content = (
         "def other():\n"
