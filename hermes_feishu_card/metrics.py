@@ -20,6 +20,7 @@ class SidecarMetrics:
     cron_fallbacks: int = 0
     zombie_sessions_removed: int = 0
     fallback_keys_cleared: int = 0
+    sessions_forced_complete: int = 0
 
     def snapshot(self) -> dict[str, int]:
         return asdict(self)

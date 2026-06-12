@@ -404,6 +404,62 @@ def _last_send_error(app: web.Application) -> str:
     return error or "feishu_send_failed"
 
 
+async def _complete_stale_chat_sessions(
+    request: web.Request, event: SidecarEvent,
+    sessions: Dict[str, CardSession],
+    feishu_message_ids: Dict[str, str],
+    message_bot_ids: Dict[str, str],
+    metrics: SidecarMetrics,
+) -> None:
+    """Complete any existing uncompleted sessions for the same chat+thread+profile.
+    Called before creating a new session on message.started. This handles
+    the interrupt case where the old agent was interrupted without emitting
+    message.completed, leaving a stale 'thinking' card.
+
+    Thread/conversation isolation: only sessions with the same
+    (chat_id, conversation_id, profile_id) triple are matched.
+    All matching uncompleted sessions are force-completed
+    (handles the case of multiple stale sessions).
+    """
+    current_profile_id = _safe_profile_id(event.data.get("profile_id"))
+
+    for session_key, session in list(sessions.items()):
+        # Profile isolation: extract profile from session_key and compare
+        session_profile_id = ""
+        if ":" in session_key:
+            session_profile_id = session_key.split(":", 1)[0]
+        if session_profile_id and session_profile_id != current_profile_id:
+            continue
+        if not session_profile_id and current_profile_id != "default":
+            continue
+
+        # Must match same chat AND same thread/conversation
+        if session.chat_id != event.chat_id:
+            continue
+        if session.conversation_id != event.conversation_id:
+            continue
+        if session.status in {"completed", "failed"}:
+            continue
+
+        # Found a stale session from the same chat/thread/profile — complete it
+        old_feishu_msg_id = feishu_message_ids.get(session_key)
+        session.force_complete()
+        metrics.sessions_forced_complete += 1
+
+        if old_feishu_msg_id:
+            _store_card_summary(request.app, event, session, old_feishu_msg_id)
+            bot_id = message_bot_ids.get(session_key)
+            card = _render_session_card(request, session)
+            # Best-effort: dispatch old card update as background task.
+            # Not tracked in UPDATE_TASKS_KEY; on shutdown the task is
+            # cancelled silently (acceptable since the card is stale).
+            # _retry_terminal_update has 1s/2s/4s sleeps — don't block the lock
+            asyncio.create_task(
+                _retry_terminal_update(request.app, old_feishu_msg_id, card, bot_id)
+            )
+
+
+
 async def _apply_event_locked(request: web.Request, event: SidecarEvent) -> tuple[web.Response, Any]:
     """Process event state inside the lock. Returns (response, post_lock_task).
 
@@ -436,6 +492,12 @@ async def _apply_event_locked(request: web.Request, event: SidecarEvent) -> tupl
             )
             metrics.events_ignored += 1
             return web.json_response({"ok": True, "applied": False}), None
+
+        # Complete any stale session from the same chat (interrupt handling)
+        await _complete_stale_chat_sessions(
+            request, event, sessions, feishu_message_ids, message_bot_ids, metrics,
+        )
+
         session = CardSession(
             conversation_id=event.conversation_id,
             message_id=event.message_id,

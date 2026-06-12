@@ -279,3 +279,59 @@ def test_tool_count_increments_for_different_tool_ids():
         session.apply(e)
     assert session.tool_count == 3
     assert len(session.tools) == 3
+
+
+def test_force_complete_from_thinking_preserves_content():
+    """force_complete on a thinking session should set completed and preserve content."""
+    session = CardSession(conversation_id="chat-1", message_id="msg-1", chat_id="oc_abc")
+    assert session.apply(event("thinking.delta", 1, {"text": "Hello world"}))
+    session.force_complete()
+    assert session.status == "completed"
+    assert session.answer_text == "Hello world"
+
+
+def test_force_complete_already_completed_is_noop():
+    """force_complete on a completed session should not modify anything."""
+    session = CardSession(conversation_id="chat-1", message_id="msg-1", chat_id="oc_abc")
+    assert session.apply(event("thinking.delta", 1, {"text": "Thinking"}))
+    session.force_complete()
+    original_answer = session.answer_text
+    session.force_complete()
+    assert session.status == "completed"
+    assert session.answer_text == original_answer
+
+
+def test_force_complete_already_failed_is_noop():
+    """force_complete on a failed session should not modify anything."""
+    session = CardSession(conversation_id="chat-1", message_id="msg-1", chat_id="oc_abc")
+    assert session.apply(event("message.failed", 1, {"error": "Error"}))
+    session.force_complete()
+    assert session.status == "failed"  # should stay failed, not overwrite to completed
+
+
+def test_force_complete_clears_active_interaction():
+    """force_complete should clear active_interaction to avoid stale buttons."""
+    session = CardSession(conversation_id="chat-1", message_id="msg-1", chat_id="oc_abc")
+    assert session.apply(event("interaction.requested", 1, {
+        "interaction_id": "int-1", "kind": "choice", "prompt": "Choose", "options": []
+    }))
+    assert session.active_interaction is not None
+    session.force_complete()
+    assert session.active_interaction is None
+
+
+def test_force_complete_after_force_complete_apply_returns_false():
+    """After force_complete, apply() should reject further events."""
+    session = CardSession(conversation_id="chat-1", message_id="msg-1", chat_id="oc_abc")
+    assert session.apply(event("thinking.delta", 1, {"text": "Some thinking"}))
+    session.force_complete()
+    # Subsequent events should be rejected
+    assert not session.apply(event("thinking.delta", 2, {"text": "More thinking"}))
+
+
+def test_force_complete_preserves_existing_answer_text():
+    """If session already has answer_text, force_complete shouldn't overwrite it."""
+    session = CardSession(conversation_id="chat-1", message_id="msg-1", chat_id="oc_abc")
+    assert session.apply(event("answer.delta", 1, {"text": "Existing answer"}))
+    session.force_complete()
+    assert session.answer_text == "Existing answer"

@@ -72,6 +72,18 @@ class CardSession:
             return self.answer_text
         return self.thinking_text
 
+    def force_complete(self) -> None:
+        """Force session to completed status, preserving current content.
+        Used when a new message interrupts an ongoing session.
+        If only thinking_text exists, it is promoted to answer_text
+        so the card shows the content. Clears active_interaction."""
+        if self.status in {"completed", "failed"}:
+            return
+        self.status = "completed"
+        if not self.answer_text and self.thinking_text:
+            self.answer_text = self.thinking_text
+        self.active_interaction = None
+
     def apply(self, event: SidecarEvent) -> bool:
         if (
             event.conversation_id != self.conversation_id
