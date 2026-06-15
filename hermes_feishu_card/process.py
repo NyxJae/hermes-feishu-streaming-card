@@ -146,6 +146,9 @@ def clear_pid() -> None:
 
 
 def pid_is_running(pid: int) -> bool:
+    """Check if a process with the given PID is running (cross-platform)."""
+    if os.name == 'nt':
+        return _pid_is_running_windows(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -155,23 +158,48 @@ def pid_is_running(pid: int) -> bool:
     return True
 
 
+def _pid_is_running_windows(pid: int) -> bool:
+    """Windows-specific: check process existence via kernel32.OpenProcess."""
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        # PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
+        handle = kernel32.OpenProcess(0x0400 | 0x0010, False, pid)
+        if handle:
+            kernel32.CloseHandle(handle)
+            return True
+        # ERROR_ACCESS_DENIED (5) = process exists but no permission to query
+        return ctypes.get_last_error() == 5
+    except (OSError, AttributeError):
+        return True  # fail-open: assume running on error
+
 def stop_pid(pid: int) -> None:
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(pid, sig)
-        except ProcessLookupError:
-            return
-        except OSError:
+    # Cross-platform signals: Windows lacks SIGKILL, use integer 9 as fallback
+    try:
+        SIGKILL = signal.SIGKILL
+    except AttributeError:
+        SIGKILL = 9  # signal 9 = SIGKILL
+    for sig in (signal.SIGTERM, SIGKILL):
+        if os.name == 'nt':
             try:
                 os.kill(pid, sig)
+            except OSError:  # Windows: os.kill on dead PID raises OSError, not ProcessLookupError
+                return
+        else:
+            try:
+                os.killpg(pid, sig)
             except ProcessLookupError:
                 return
+            except OSError:
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    return
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             if not pid_is_running(pid):
                 return
             time.sleep(0.05)
-
 
 def pid_path() -> Path:
     return state_dir() / PIDFILE_NAME
